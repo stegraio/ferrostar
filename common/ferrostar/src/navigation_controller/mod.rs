@@ -20,12 +20,14 @@ use crate::{
     models::{Route, RouteStep, UserLocation, Waypoint},
     navigation_controller::{
         models::TripSummary,
+        step_advance::StepAdvanceResult,
         waypoint_advance::{WaypointAdvanceChecker, WaypointAdvanceResult, WaypointCheckEvent},
     },
     navigation_session::{NavigationObserver, NavigationSession, recording::NavigationRecorder},
 };
 use chrono::Utc;
 use geo::geometry::{Coord, LineString};
+use geo::{Distance, Haversine, Length};
 use models::{NavState, NavigationControllerConfig, StepAdvanceStatus, TripState};
 use std::clone::Clone;
 use std::sync::Arc;
@@ -123,31 +125,99 @@ impl Navigator for NavigationController {
         const INITIAL_STEP_SLACK_M: f64 = 25.0;
         const INITIAL_STEP_MIN_SPEED_MPS: f64 = 2.0;
         const INITIAL_STEP_MAX_HEADING_DELTA_DEG: f64 = 100.0;
+        // When starting navigation near the actual beginning of the route
+        // (matching the 50 m phone / 100 m CarPlay & Android Auto "Go" radius),
+        // prefer the earliest steps near the start so a round trip or a route
+        // whose later leg passes near the start never jumps straight to the
+        // return leg or "Arrival".
+        const START_OF_ROUTE_PROXIMITY_M: f64 = 100.0;
+        const HEADING_TIEBREAK_MAX_DEVIATION_M: f64 = 50.0;
+        const DEGENERATE_STEP_LEN_M: f64 = 1e-6;
 
         let user_point: geo::Point = location.into();
-        let step_deviations: Vec<(usize, f64)> = remaining_steps
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, step)| {
-                crate::algorithms::deviation_from_line(&user_point, &step.get_linestring())
-                    .map(|deviation| (idx, deviation))
-            })
-            .collect();
+        let route_start = remaining_steps
+            .first()
+            .and_then(|step| step.geometry.first())
+            .map(|c| geo::Point::from(*c));
+        let dist_to_route_start = route_start.map(|s| Haversine.distance(user_point, s));
+        let near_route_start =
+            dist_to_route_start.is_some_and(|d| d <= START_OF_ROUTE_PROXIMITY_M);
+        let has_degenerate_arrival = remaining_steps.len() > 1
+            && remaining_steps
+                .last()
+                .is_some_and(|s| Haversine.length(&s.get_linestring()) < DEGENERATE_STEP_LEN_M);
 
-        let closest_step_idx: Option<usize> = if let Some(min_deviation) = step_deviations
+        let mut cum_start_m = 0.0;
+        // (step_idx, deviation_m, cumulative_start_m, ends_near_route_start)
+        let mut step_candidates: Vec<(usize, f64, f64, bool)> = Vec::with_capacity(remaining_steps.len());
+        for (idx, step) in remaining_steps.iter().enumerate() {
+            let ls = step.get_linestring();
+            let geom_len = Haversine.length(&ls);
+            let step_start_m = cum_start_m;
+            cum_start_m += if step.distance > 0.0 { step.distance } else { geom_len };
+
+            // Never seed initial navigation directly onto the trailing zero-length
+            // OSRM arrive step when earlier road steps exist.
+            if has_degenerate_arrival && idx == remaining_steps.len() - 1 {
+                continue;
+            }
+            let ends_near_start = route_start.is_some_and(|start_pt| {
+                ls.coords()
+                    .last()
+                    .is_some_and(|c| Haversine.distance(geo::Point::from(*c), start_pt) <= START_OF_ROUTE_PROXIMITY_M)
+            });
+            if let Some(deviation) = crate::algorithms::deviation_from_line(&user_point, &ls) {
+                step_candidates.push((idx, deviation, step_start_m, ends_near_start));
+            }
+        }
+
+        // When the user starts near the route's actual beginning, restrict
+        // candidate seeding to steps starting near the beginning of the route
+        // (and exclude a final approach step returning to the start on short
+        // loops). Mid-route starts (> 100 m from route start) search all steps.
+        let last_non_arrival_idx = if has_degenerate_arrival {
+            remaining_steps.len().saturating_sub(2)
+        } else {
+            remaining_steps.len().saturating_sub(1)
+        };
+        let active_candidates: Vec<(usize, f64)> = if let Some(d_start) = dist_to_route_start {
+            if d_start <= START_OF_ROUTE_PROXIMITY_M {
+                let start_window_m = d_start + INITIAL_STEP_SLACK_M;
+                let early: Vec<(usize, f64)> = step_candidates
+                    .iter()
+                    .filter(|&&(idx, _, start_m, ends_near_start)| {
+                        start_m <= start_window_m
+                            && !(idx > 0 && idx == last_non_arrival_idx && ends_near_start)
+                    })
+                    .map(|&(idx, d, _, _)| (idx, d))
+                    .collect();
+                if early.iter().any(|&(_, d)| d <= START_OF_ROUTE_PROXIMITY_M) {
+                    early
+                } else {
+                    step_candidates.iter().map(|&(idx, d, _, _)| (idx, d)).collect()
+                }
+            } else {
+                step_candidates.iter().map(|&(idx, d, _, _)| (idx, d)).collect()
+            }
+        } else {
+            step_candidates.iter().map(|&(idx, d, _, _)| (idx, d)).collect()
+        };
+
+        let closest_step_idx: Option<usize> = if let Some(min_deviation) = active_candidates
             .iter()
             .map(|(_, d)| *d)
             .fold(None, |acc: Option<f64>, d| {
                 Some(acc.map_or(d, |m: f64| m.min(d)))
             }) {
-            let plausible: Vec<usize> = step_deviations
+            let plausible: Vec<usize> = active_candidates
                 .iter()
                 .filter(|(_, d)| *d <= min_deviation + INITIAL_STEP_SLACK_M)
                 .map(|(idx, _)| *idx)
                 .collect();
 
             let course_is_trustworthy = location.course_over_ground.is_some()
-                && location.speed.map(|s| s.value).unwrap_or(0.0) >= INITIAL_STEP_MIN_SPEED_MPS;
+                && location.speed.map(|s| s.value).unwrap_or(0.0) >= INITIAL_STEP_MIN_SPEED_MPS
+                && min_deviation <= HEADING_TIEBREAK_MAX_DEVIATION_M;
 
             let heading_aligned_idx = if course_is_trustworthy {
                 let heading = location.course_over_ground.unwrap().degrees as f64;
@@ -192,7 +262,25 @@ impl Navigator for NavigationController {
         // would immediately trigger step-advance in update_user_location.
         const NEAR_END_THRESHOLD: f64 = 20.0;
         while remaining_steps.len() > 1 {
+            // Never proactively drain straight into a trailing zero-length
+            // arrive step when starting near the route's actual start.
+            if near_route_start
+                && remaining_steps.len() == 2
+                && Haversine.length(&remaining_steps[1].get_linestring()) < DEGENERATE_STEP_LEN_M
+            {
+                break;
+            }
             let step_linestring = remaining_steps[0].get_linestring();
+            // Do not drain a loop step whose start is also under the user
+            // (e.g. a single-step / bird-mode round trip where start == end).
+            let step_len = Haversine.length(&step_linestring);
+            let near_step_start = step_linestring
+                .coords()
+                .next()
+                .is_some_and(|c| Haversine.distance(geo::Point::from(*c), user_point) <= NEAR_END_THRESHOLD);
+            if step_len > 2.0 * NEAR_END_THRESHOLD && near_step_start {
+                break;
+            }
             if crate::algorithms::is_within_threshold_to_end_of_linestring(
                 &user_point,
                 &step_linestring,
@@ -381,6 +469,22 @@ impl Navigator for NavigationController {
                 };
 
                 let is_arriving = remaining_steps.len() <= 2;
+                // Guard a single-step loop (e.g. a 2-step bird-mode round trip where
+                // step 0 starts and ends at the origin): before the rider has moved
+                // along the loop, `DistanceToEndOfStepCondition` would otherwise see
+                // 0 m to the loop's endpoint and jump straight to Arrival on tick 1.
+                let at_start_of_loop_step = is_arriving
+                    && remaining_steps.len() == 2
+                    && summary.distance_traveled < 20.0
+                    && {
+                        let ls = current_step.get_linestring();
+                        let len = Haversine.length(&ls);
+                        let user_pt: geo::Point = location.into();
+                        len > 40.0
+                            && ls.coords().next().is_some_and(|c| {
+                                Haversine.distance(geo::Point::from(*c), user_pt) <= 20.0
+                            })
+                    };
 
                 // Build the intermediate state for THIS location first
                 // (carrying the previous deviation as a placeholder), then
@@ -412,7 +516,9 @@ impl Navigator for NavigationController {
                 let intermediate_trip_state = intermediate_trip_state.with_deviation(deviation);
 
                 // Get the step advance condition result.
-                let step_advance_result = if is_arriving {
+                let step_advance_result = if at_start_of_loop_step {
+                    StepAdvanceResult::continue_with_state(state.step_advance_condition())
+                } else if is_arriving {
                     self.config
                         .arrival_step_advance_condition
                         .should_advance_step(intermediate_trip_state.clone())
@@ -1020,5 +1126,152 @@ mod tests {
             2,
             "no course should fall back to the earliest leg"
         );
+    }
+
+    #[test]
+    fn nearest_segment_bearing_ignores_degenerate_zero_length_arrive_step() {
+        let dest = Coord { x: 0.0, y: 0.0 };
+        let arrive_line = LineString::new(vec![dest, dest]);
+        assert_eq!(
+            crate::algorithms::nearest_segment_bearing_deg(&geo::Point::from(dest), &arrive_line),
+            None,
+            "zero-length arrive segment must not report phantom 0.0° North bearing"
+        );
+    }
+
+    #[test]
+    fn round_trip_start_always_seeds_step_zero_not_arrival() {
+        // Rectangular ~4 km round trip starting & ending at (0.0, 0.0), plus
+        // OSRM's degenerate zero-length final arrive step at (0.0, 0.0).
+        // Step 0 departs South (180°), step 1 goes East, step 2 goes North,
+        // step 3 returns West to (0.0, 0.0), step 4 is degenerate arrive [0,0 -> 0,0].
+        let step0 = gen_dummy_route_step(0.0, 0.0, 0.0, -0.01);
+        let step1 = gen_dummy_route_step(0.0, -0.01, 0.01, -0.01);
+        let step2 = gen_dummy_route_step(0.01, -0.01, 0.01, 0.0);
+        let step3_return = gen_dummy_route_step(0.01, 0.0, 0.0, 0.0);
+        let step4_arrive = gen_dummy_route_step(0.0, 0.0, 0.0, 0.0);
+        let route = gen_route_from_steps(vec![step0, step1, step2, step3_return, step4_arrive]);
+        let controller =
+            NavigationController::new(route, simple_config(RouteDeviationTracking::None));
+
+        let remaining_count = |state: &NavState| match state.trip_state() {
+            TripState::Navigating {
+                remaining_steps, ..
+            } => remaining_steps.len(),
+            other => panic!("expected Navigating, got {other:?}"),
+        };
+
+        // 1. Stationary right at start.
+        let at_start = controller.get_initial_state(test_location(0.0, 0.0, None, None));
+        assert_eq!(remaining_count(&at_start), 5, "stationary at start -> step 0");
+
+        // 2. Stationary 35 m East along the return leg (only ~0 m from step3_return,
+        //    ~35 m from step0 — outside the 25 m slack!). Must STILL pick step 0.
+        let on_return_side =
+            controller.get_initial_state(test_location(0.00032, 0.0, None, None));
+        assert_eq!(
+            remaining_count(&on_return_side),
+            5,
+            "35 m from start on return leg -> must still seed step 0, not Arrival"
+        );
+
+        // 3. Moving West (270°, matching return leg!) at 5 m/s near start.
+        let moving_return_heading =
+            controller.get_initial_state(test_location(0.00005, 0.0, Some(270), Some(5.0)));
+        assert_eq!(
+            remaining_count(&moving_return_heading),
+            5,
+            "moving along return heading near start -> must still seed step 0"
+        );
+
+        // 4. Moving North (0°, opposite step 0's South bearing, matching old phantom
+        //    0° bearing on degenerate arrive step!) at 5 m/s at start.
+        let moving_north =
+            controller.get_initial_state(test_location(0.0, 0.0, Some(0), Some(5.0)));
+        assert_eq!(
+            remaining_count(&moving_north),
+            5,
+            "moving North at start must never seed degenerate arrive step"
+        );
+
+        // 5. Mid-route join (at midpoint of step 2, >1 km from start) still seeds step 2.
+        let mid_route =
+            controller.get_initial_state(test_location(0.01, -0.005, Some(0), Some(10.0)));
+        assert_eq!(
+            remaining_count(&mid_route),
+            3,
+            "mid-route start far from route origin should still seed step 2"
+        );
+    }
+
+    #[test]
+    fn route_passing_near_start_seeds_step_zero_when_starting_at_origin() {
+        // Step 0 departs North from (0, 0); step 2 passes right over (0.00025, 0) (~28 m
+        // east of origin) heading East; step 3 continues far away.
+        let step0 = gen_dummy_route_step(0.0, 0.0, 0.0, 0.01);
+        let step1 = gen_dummy_route_step(0.0, 0.01, 0.00025, 0.0);
+        let step2_nearby = gen_dummy_route_step(0.00025, 0.0, 0.01, 0.0);
+        let step3_arrive = gen_dummy_route_step(0.01, 0.0, 0.01, 0.0);
+        let route = gen_route_from_steps(vec![step0, step1, step2_nearby, step3_arrive]);
+        let controller =
+            NavigationController::new(route, simple_config(RouteDeviationTracking::None));
+
+        // User is 30 m east of start (closer to step2_nearby than step0) and moving East.
+        let state =
+            controller.get_initial_state(test_location(0.00027, 0.0, Some(90), Some(4.0)));
+        match state.trip_state() {
+            TripState::Navigating {
+                remaining_steps, ..
+            } => assert_eq!(
+                remaining_steps.len(),
+                4,
+                "starting near route origin must pick step 0, not a later crossing leg"
+            ),
+            other => panic!("expected Navigating, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn single_step_loop_does_not_proactively_drain_into_arrival() {
+        // Single loop step starting and ending at (0, 0), followed by degenerate arrive.
+        let mut loop_step = gen_dummy_route_step(0.0, 0.0, 0.0, 0.0);
+        loop_step.geometry = vec![
+            GeographicCoordinate { lng: 0.0, lat: 0.0 },
+            GeographicCoordinate { lng: 0.0, lat: 0.01 },
+            GeographicCoordinate { lng: 0.01, lat: 0.01 },
+            GeographicCoordinate { lng: 0.0, lat: 0.0 },
+        ];
+        loop_step.distance = 3500.0;
+        let arrive = gen_dummy_route_step(0.0, 0.0, 0.0, 0.0);
+        let route = gen_route_from_steps(vec![loop_step, arrive]);
+        let controller =
+            NavigationController::new(route, simple_config(RouteDeviationTracking::None));
+
+        let state = controller.get_initial_state(test_location(0.0, 0.0, None, None));
+        match state.trip_state() {
+            TripState::Navigating {
+                remaining_steps, ..
+            } => assert_eq!(
+                remaining_steps.len(),
+                2,
+                "single-step loop at start must stay on step 0, not drain to Arrival"
+            ),
+            other => panic!("expected Navigating, got {other:?}"),
+        }
+
+        // Android immediately replays the starting fix into update_user_location:
+        // must still stay on step 0 rather than immediately advancing to Arrival.
+        let after_first_fix =
+            controller.update_user_location(test_location(0.0, 0.0, None, None), state);
+        match after_first_fix.trip_state() {
+            TripState::Navigating {
+                remaining_steps, ..
+            } => assert_eq!(
+                remaining_steps.len(),
+                2,
+                "first location replay at start of single-step loop must not advance to Arrival"
+            ),
+            other => panic!("expected Navigating, got {other:?}"),
+        }
     }
 }
