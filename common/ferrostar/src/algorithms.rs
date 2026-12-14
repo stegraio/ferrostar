@@ -265,11 +265,19 @@ pub(crate) fn point_to_segment_deviation_m(p: &Point<f64>, a: Coord, b: Coord) -
 pub fn nearest_segment_bearing_deg(p: &Point<f64>, line: &LineString<f64>) -> Option<f64> {
     let mut best: Option<(f64, f64)> = None;
     for w in line.0.windows(2) {
+        let a = Point::from(w[0]);
+        let b = Point::from(w[1]);
+        // A zero-length segment (such as OSRM's degenerate final arrive step `[dest, dest]`)
+        // has no direction; `initial_bearing_deg(p, p)` evaluates `atan2(0, 0) = 0.0°` (North),
+        // which would spuriously align with any northward heading.
+        if Haversine.distance(a, b) < 1e-6 {
+            continue;
+        }
         let Some(d) = point_to_segment_deviation_m(p, w[0], w[1]) else {
             continue;
         };
 
-        let bearing = initial_bearing_deg(&Point::from(w[0]), &Point::from(w[1]));
+        let bearing = initial_bearing_deg(&a, &b);
         match best {
             None => best = Some((d, bearing)),
             Some((best_d, _)) if d < best_d => best = Some((d, bearing)),
@@ -296,9 +304,14 @@ pub(crate) fn segment_bearings_within(
     line.0
         .windows(2)
         .filter_map(|w| {
+            let a = Point::from(w[0]);
+            let b = Point::from(w[1]);
+            if Haversine.distance(a, b) < 1e-6 {
+                return None;
+            }
             let d = point_to_segment_deviation_m(p, w[0], w[1])?;
             if d <= tolerance_m {
-                Some(initial_bearing_deg(&Point::from(w[0]), &Point::from(w[1])))
+                Some(initial_bearing_deg(&a, &b))
             } else {
                 None
             }
