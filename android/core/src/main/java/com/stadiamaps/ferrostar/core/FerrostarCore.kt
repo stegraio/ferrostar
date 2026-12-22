@@ -4,6 +4,7 @@ import androidx.annotation.VisibleForTesting
 import com.stadiamaps.ferrostar.core.http.HttpClientProvider
 import com.stadiamaps.ferrostar.core.service.ForegroundServiceManager
 import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -123,7 +124,8 @@ class FerrostarCore(
 
   // Maintains a set of utterance IDs which have been seen previously.
   // This helps us maintain the guarantee that the observer won't see the same one twice.
-  private val _queuedUtteranceIds: MutableSet<Uuid> = mutableSetOf()
+  // Fixes add to it on the executor's thread, and a new route or a stop clears it from another.
+  private val _queuedUtteranceIds: MutableSet<Uuid> = ConcurrentHashMap.newKeySet()
 
   var isCalculatingNewRoute: Boolean = false
     private set
@@ -131,8 +133,27 @@ class FerrostarCore(
   private val _executor = Executors.newSingleThreadScheduledExecutor()
   private val _scope = CoroutineScope(Dispatchers.IO)
 
+  // Guards which trip runs and where it is: the five properties below are read and written together
+  // under it.
+  //
+  // Each fix is worked out on _executor, while the trip is started, replaced, advanced and stopped
+  // from any thread. That takes a while (the whole remaining route crosses the FFI), so the result
+  // is used only if the trip is still what it was worked out from. Otherwise a fix in flight would
+  // write the old route's trip over the new one, and bring a stopped trip back.
+  //
+  // Held for those reads and writes alone: never while the core works, while an observer is called
+  // or while _state is set (its collectors may run in place). So nobody waits here for a fix being
+  // worked out, and nothing can deadlock on it.
+  private val _tripLock = Any()
   private var _navigationSession: NavigationSession? = null
   private val _navState: MutableStateFlow<NavState?> = MutableStateFlow(null)
+  // The fix the trip's state was worked out from. Null when the trip started without one.
+  private var _tripFix: UserLocation? = null
+  // Goes up at every change of the trip: a start, a replaced route, a new state, a stop.
+  private var _tripVersion = 0L
+  // Goes up at every stop: a stop may come while a start or a replaced route is being worked out.
+  private var _stops = 0L
+
   private var _state: MutableStateFlow<NavigationState> = MutableStateFlow(NavigationState())
   private var _routeRequestInFlight = false
   // The last timestamp at which we triggered a recalculation,
@@ -232,11 +253,14 @@ class FerrostarCore(
    * @param route the route to navigate.
    * @param config change the configuration in the core before staring navigation. This was
    *   originally provided on init, but you can set a new value for future sessions.
+   * @return true when the trip runs. False when [stopNavigation] was called (on another thread)
+   *   while it was being worked out: nothing runs then.
    * @throws UserLocationUnknown if the location provider has no last known location.
    */
   @Throws(UserLocationUnknown::class)
-  fun startNavigation(route: Route, config: NavigationControllerConfig? = null) {
+  fun startNavigation(route: Route, config: NavigationControllerConfig? = null): Boolean {
     stopNavigation()
+    val stops = stopCount()
 
     // Start the foreground notification service
     foregroundServiceManager?.startService(this::stopNavigation)
@@ -245,11 +269,10 @@ class FerrostarCore(
     _config = config ?: _config
 
     val navigationSession = sessionBuilder.build(route, config)
-    _navigationSession = navigationSession
 
+    val fix = locationProvider.lastLocation
     val startingLocation =
-        locationProvider.lastLocation
-            ?: UserLocation(route.geometry.first(), 0.0, null, Instant.now(), null, null, null)
+        fix ?: UserLocation(route.geometry.first(), 0.0, null, Instant.now(), null, null, null)
 
     val initialNavState = navigationSession.getInitialState(startingLocation)
 
@@ -291,13 +314,12 @@ class FerrostarCore(
       }
     }
 
-    val newState = NavigationState(tripState = initialNavState.tripState, route.geometry, false)
+    if (!putInPlace(navigationSession, initialNavState, fix, stops)) return false
     handleStateUpdate(initialNavState, startingLocation)
-
-    _navState.value = initialNavState
-    _state.value = newState
+    publishNewTrip(navigationSession, route)
 
     locationProvider.addListener(this, _executor)
+    return true
   }
 
   /**
@@ -311,22 +333,20 @@ class FerrostarCore(
    */
   fun resumeNavigation() {
     stopNavigation()
+    val stops = stopCount()
 
     // Start the foreground notification service
     foregroundServiceManager?.startService(this::stopNavigation)
 
     val (navigationSession, route, navState) = sessionBuilder.buildResumedSession()
-    _navigationSession = navigationSession
 
     val startingLocation =
         locationProvider.lastLocation
             ?: UserLocation(route.geometry.first(), 0.0, null, Instant.now(), null, null, null)
 
-    val newState = NavigationState(tripState = navState.tripState, route.geometry, false)
+    if (!putInPlace(navigationSession, navState, null, stops)) return
     handleStateUpdate(navState, startingLocation)
-
-    _navState.value = navState
-    _state.value = newState
+    publishNewTrip(navigationSession, route)
 
     locationProvider.addListener(this, _executor)
   }
@@ -337,47 +357,60 @@ class FerrostarCore(
    * This allows you to reuse the existing view model. Do not call this method unless you are
    * already navigating.
    *
+   * The trip goes on along the old route until the new one is worked out. From then on nothing
+   * worked out from the old route is used, and the newest fix counts for the new one.
+   *
    * @param route the route to navigate.
    * @param config change the configuration in the core before staring navigation. This was
    *   originally provided on init, but you can set a new value for future sessions.
+   * @return true when the trip runs on [route]. False when no trip runs, also when [stopNavigation]
+   *   was called (on another thread) while [route] was being worked out: it stays stopped.
    */
-  fun replaceRoute(route: Route, config: NavigationControllerConfig? = null) {
+  fun replaceRoute(route: Route, config: NavigationControllerConfig? = null): Boolean {
+    val stops =
+        synchronized(_tripLock) {
+          if (_navigationSession == null) return false
+          _stops
+        }
+
     // Apply the new config if provided, otherwise use the original.
     _config = config ?: _config
 
     val navigationSession = sessionBuilder.build(route, config)
-    _navigationSession = navigationSession
 
+    val fix = locationProvider.lastLocation
     val startingLocation =
-        locationProvider.lastLocation
-            ?: UserLocation(route.geometry.first(), 0.0, null, Instant.now(), null, null, null)
-
-    _queuedUtteranceIds.clear()
-    spokenInstructionObserver?.stopAndClearQueue()
+        fix ?: UserLocation(route.geometry.first(), 0.0, null, Instant.now(), null, null, null)
 
     val newState = navigationSession.getInitialState(startingLocation)
 
-    handleStateUpdate(newState, startingLocation)
+    if (!putInPlace(navigationSession, newState, fix, stops)) return false
 
-    _navState.update { newState }
-    _state.update { NavigationState(tripState = newState.tripState, route.geometry, false) }
+    _queuedUtteranceIds.clear()
+    spokenInstructionObserver?.stopAndClearQueue()
+    handleStateUpdate(newState, startingLocation)
+    publishNewTrip(navigationSession, route)
+
+    // A fix that came meanwhile went to the old route's trip, or is still in flight for it.
+    _executor.execute { catchUp() }
+    return true
   }
 
   fun advanceToNextStep() {
-    val session = _navigationSession
-    val location = _lastLocation
+    val location = _lastLocation ?: return
+    val asked = currentTrip() ?: return
 
-    if (session != null && location != null) {
-      _navState.value?.let {
-        val newState = session.advanceToNextStep(state = it)
-        handleStateUpdate(newState, location)
+    var trip = asked
+    while (true) {
+      val newState = trip.session.advanceToNextStep(state = trip.state)
+      if (publishIfUnchanged(trip, newState, trip.fix, location)) return
 
-        _navState.update { newState }
-        _state.update { currentState ->
-          NavigationState(
-              tripState = newState.tripState, currentState.routeGeometry, isCalculatingNewRoute)
-        }
-      }
+      // A fix came first: the step is left from there. Not when that fix has left it already, and
+      // never a step of another route.
+      trip =
+          currentTrip()?.takeIf {
+            it.session === asked.session && it.remainingSteps == asked.remainingSteps
+          } ?: return
     }
   }
 
@@ -386,12 +419,105 @@ class FerrostarCore(
     if (stopLocationUpdates) {
       locationProvider.removeListener(this)
     }
-    _navigationSession?.destroy()
-    _navigationSession = null
-    _state.value = NavigationState()
+    val stopped =
+        synchronized(_tripLock) {
+          _tripVersion++
+          _stops++
+          _navigationSession.also { _navigationSession = null }
+        }
+    stopped?.destroy()
+    _state.update { current -> if (currentTrip() == null) NavigationState() else current }
     _queuedUtteranceIds.clear()
     spokenInstructionObserver?.stopAndClearQueue()
     _lastRecalculationLocation = null
+  }
+
+  /** The running trip, read as one. */
+  private class Trip(
+      val session: NavigationSession,
+      val state: NavState,
+      val fix: UserLocation?,
+      val version: Long
+  ) {
+    val remainingSteps: Int?
+      get() = (state.tripState as? TripState.Navigating)?.remainingSteps?.size
+  }
+
+  /** The trip as it is now. Null when none runs. */
+  private fun currentTrip(): Trip? =
+      synchronized(_tripLock) {
+        val session = _navigationSession
+        val state = _navState.value
+        if (session != null && state != null) Trip(session, state, _tripFix, _tripVersion) else null
+      }
+
+  private fun stopCount(): Long = synchronized(_tripLock) { _stops }
+
+  /**
+   * Makes [session] the running trip, unless a stop came since [stops] was read. Returns whether it
+   * runs.
+   */
+  private fun putInPlace(
+      session: NavigationSession,
+      state: NavState,
+      fix: UserLocation?,
+      stops: Long
+  ): Boolean {
+    val runs =
+        synchronized(_tripLock) {
+          if (_stops == stops) {
+            _navigationSession = session
+            _navState.value = state
+            _tripFix = fix
+            _tripVersion++
+            true
+          } else {
+            false
+          }
+        }
+    if (!runs) session.destroy()
+    return runs
+  }
+
+  /** Publishes the trip [putInPlace] put in place, with what a fix may have made of it since. */
+  private fun publishNewTrip(session: NavigationSession, route: Route) {
+    _state.update { current ->
+      val trip = currentTrip()
+      if (trip?.session === session) NavigationState(trip.state.tripState, route.geometry, false)
+      else current
+    }
+  }
+
+  /**
+   * Makes [newState], worked out from [trip], the trip's state, reacts to it and publishes it.
+   *
+   * False, and nothing done, when the trip is not [trip] any more: it was stopped, its route was
+   * replaced, or another state came first.
+   */
+  private fun publishIfUnchanged(
+      trip: Trip,
+      newState: NavState,
+      fix: UserLocation?,
+      location: UserLocation
+  ): Boolean {
+    val version =
+        synchronized(_tripLock) {
+          if (_tripVersion != trip.version) return false
+          _navState.value = newState
+          _tripFix = fix
+          ++_tripVersion
+        }
+    handleStateUpdate(newState, location)
+
+    // Unless something newer came while reacting: that publishes itself.
+    _state.update { current ->
+      if (synchronized(_tripLock) { _tripVersion == version }) {
+        NavigationState(newState.tripState, current.routeGeometry, isCalculatingNewRoute)
+      } else {
+        current
+      }
+    }
+    return true
   }
 
   /**
@@ -451,8 +577,7 @@ class FerrostarCore(
       }
 
       if (tripState.spokenInstruction != null) {
-        if (!_queuedUtteranceIds.contains(tripState.spokenInstruction.utteranceId)) {
-          _queuedUtteranceIds.add(tripState.spokenInstruction.utteranceId)
+        if (_queuedUtteranceIds.add(tripState.spokenInstruction.utteranceId)) {
           spokenInstructionObserver?.onSpokenInstructionTrigger(tripState.spokenInstruction)
         }
       }
@@ -476,20 +601,27 @@ class FerrostarCore(
 
   override fun onLocationUpdated(location: UserLocation) {
     _lastLocation = location
-    val session = _navigationSession
+    updateTrip(location)
+  }
 
-    if (session != null) {
-      _navState.value?.let {
-        val newState = session.updateUserLocation(location = location, state = it)
-        handleStateUpdate(newState, location)
+  private fun updateTrip(location: UserLocation) {
+    var trip = currentTrip() ?: return
+    while (true) {
+      val newState = trip.session.updateUserLocation(location = location, state = trip.state)
+      if (publishIfUnchanged(trip, newState, location, location)) return
 
-        _navState.update { newState }
-        _state.update { currentState ->
-          NavigationState(
-              tripState = newState.tripState, currentState.routeGeometry, isCalculatingNewRoute)
-        }
-      }
+      // The trip was advanced meanwhile: the fix is worked out again from there. After a new route
+      // catchUp sees to it.
+      val session = trip.session
+      trip = currentTrip()?.takeIf { it.session === session } ?: return
     }
+  }
+
+  /** On the executor, after a route was replaced: the newest fix, if the new trip has not seen it. */
+  private fun catchUp() {
+    val location = _lastLocation ?: return
+    val trip = currentTrip() ?: return
+    if (trip.fix == null || location.timestamp > trip.fix.timestamp) updateTrip(location)
   }
 
   override fun onHeadingUpdated(heading: Heading) {

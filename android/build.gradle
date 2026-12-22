@@ -17,5 +17,5 @@ ext {
 
 allprojects {
     group = "com.stadiamaps.ferrostar"
-    version = "0.47.137-16kb3"
+    version = "0.47.137-16kb4"
 }
