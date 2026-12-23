@@ -28,7 +28,9 @@ final class CoreLocationProviderTests: XCTestCase {
 
     func testIOSIsToldNeverToPauseTheUpdates() {
         let manager = CountingLocationManager()
-        XCTAssertTrue(manager.pausesLocationUpdatesAutomatically, "what iOS does unless told")
+        // What iOS does unless told. Set here: in a test bundle the manager starts with it off.
+        manager.pausesLocationUpdatesAutomatically = true
+        XCTAssertTrue(manager.pausesLocationUpdatesAutomatically)
 
         let provider = provider(manager)
 
