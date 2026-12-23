@@ -24,6 +24,9 @@ public class CoreLocationProvider: NSObject {
 
     private let locationManager: CLLocationManager
 
+    /// Whether the last call asked for updates: a pause reported after `stopUpdating()` starts nothing.
+    private var isUpdating = false
+
     /// The activity type of the inner CLLocationManager
     public var activityType: CLActivityType {
         get { locationManager.activityType }
@@ -39,8 +42,21 @@ public class CoreLocationProvider: NSObject {
     /// (rarely necessary except for significant change monitoring and geofencing notifications),
     /// you will need to request this access yourself.
     /// Refer to the CoreLocation framework guides for further information.
-    public init(activityType: CLActivityType, allowBackgroundLocationUpdates: Bool) {
-        locationManager = CLLocationManager()
+    ///
+    /// iOS never pauses this provider's updates by itself (`pausesLocationUpdatesAutomatically` is off). With
+    /// `.automotiveNavigation` it otherwise does so when the vehicle stands still for long (a ferry line, a queue in a
+    /// tunnel), and does not start them again when it moves: the trip would stand still until it is stopped.
+    public convenience init(activityType: CLActivityType, allowBackgroundLocationUpdates: Bool) {
+        self.init(
+            locationManager: CLLocationManager(),
+            activityType: activityType,
+            allowBackgroundLocationUpdates: allowBackgroundLocationUpdates
+        )
+    }
+
+    /// `locationManager`: a test gives its own.
+    init(locationManager: CLLocationManager, activityType: CLActivityType, allowBackgroundLocationUpdates: Bool) {
+        self.locationManager = locationManager
         authorizationStatus = locationManager.authorizationStatus
 
         super.init()
@@ -48,6 +64,7 @@ public class CoreLocationProvider: NSObject {
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         locationManager.allowsBackgroundLocationUpdates = allowBackgroundLocationUpdates
+        locationManager.pausesLocationUpdatesAutomatically = false
 
         switch locationManager.authorizationStatus {
         case .notDetermined:
@@ -69,11 +86,13 @@ public class CoreLocationProvider: NSObject {
 
 extension CoreLocationProvider: LocationProviding {
     public func startUpdating() {
+        isUpdating = true
         locationManager.startUpdatingLocation()
         locationManager.startUpdatingHeading()
     }
 
     public func stopUpdating() {
+        isUpdating = false
         locationManager.stopUpdatingLocation()
         locationManager.stopUpdatingHeading()
     }
@@ -96,6 +115,12 @@ extension CoreLocationProvider: CLLocationManagerDelegate {
 
     public func locationManager(_: CLLocationManager, didFailWithError error: Error) {
         delegate?.locationManager(self, didFailWithError: error)
+    }
+
+    /// iOS paused the updates all the same: ask for them again at once, as it would not go on by itself.
+    public func locationManagerDidPauseLocationUpdates(_ manager: CLLocationManager) {
+        guard isUpdating else { return }
+        manager.startUpdatingLocation()
     }
 
     public func locationManagerDidChangeAuthorization(_: CLLocationManager) {
