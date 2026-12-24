@@ -9,6 +9,15 @@ final class CoreLocationProviderTests: XCTestCase {
         private(set) var starts = 0
         private(set) var stops = 0
 
+        /// On unless the app turns it off, as in an app on a phone. Kept here: in a test bundle, which has no
+        /// `location`
+        /// background mode, the real manager starts with it off and stays off.
+        private var pauses = true
+        override var pausesLocationUpdatesAutomatically: Bool {
+            get { pauses }
+            set { pauses = newValue }
+        }
+
         override func startUpdatingLocation() { starts += 1 }
         override func stopUpdatingLocation() { stops += 1 }
         override func startUpdatingHeading() {}
