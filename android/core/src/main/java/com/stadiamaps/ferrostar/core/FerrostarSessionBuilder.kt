@@ -18,7 +18,7 @@ import uniffi.ferrostar.createNavigationSession
  *
  * @param config The default Navigation Controller configuration.
  */
-class FerrostarSessionBuilder(private var config: NavigationControllerConfig) {
+open class FerrostarSessionBuilder(private var config: NavigationControllerConfig) {
 
   private var caching: NavigationSessionCache? = null
   private var recorder: NavigationRecorder? = null
@@ -85,7 +85,8 @@ class FerrostarSessionBuilder(private var config: NavigationControllerConfig) {
     return Triple(session, record.route, navState)
   }
 
-  fun build(route: Route, config: NavigationControllerConfig? = null): NavigationSession {
+  /** Open so that an app's tests can run [FerrostarCore] without the Rust library. */
+  open fun build(route: Route, config: NavigationControllerConfig? = null): NavigationSession {
     val observers: List<NavigationObserver> = listOfNotNull(caching, recorder) + custom
 
     config?.let { this.config = it }

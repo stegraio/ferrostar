@@ -58,8 +58,10 @@ class TripChangeDuringFixTest {
 
   private val old = route("old", 3)
   private val new = route("new", 4)
+  private val newer = route("newer", 5)
   private val oldSession = FakeSession(old)
   private val newSession = FakeSession(new)
+  private val newerSession = FakeSession(newer)
 
   private val gps = Gps()
   private val service = Service()
@@ -76,7 +78,11 @@ class TripChangeDuringFixTest {
     val sessions = mockk<FerrostarSessionBuilder>()
     every { sessions.build(any(), any()) } answers
         {
-          if (firstArg<Route>() == old) oldSession else newSession
+          when (firstArg<Route>()) {
+            old -> oldSession
+            new -> newSession
+            else -> newerSession
+          }
         }
     val condition = StepAdvanceCondition(NoHandle)
     core =
@@ -273,7 +279,131 @@ class TripChangeDuringFixTest {
     assertTrue("no location is asked for", gps.idle)
   }
 
+  /**
+   * The app looked whether the trip was still wanted, and then the stop came, before the core was
+   * asked. Nothing starts, and a trip started since is left alone.
+   */
+  @Test
+  fun aStopTheCallerHasNotSeenIsFinal() {
+    val seen = core.stopCount
+    elsewhere { core.stopNavigation() }
+    assertFalse(core.startNavigation(new, stopsSeen = seen))
+    assertStopped()
+    assertFalse("nor does its service", service.up)
+    assertTrue("nobody listens", gps.idle)
+
+    assertTrue(core.startNavigation(newer))
+    assertFalse(core.replaceRoute(new, stopsSeen = seen))
+    assertFalse(core.startNavigation(new, stopsSeen = seen))
+    assertGuides(newer, stepsLeft = 5, at = fix(1))
+  }
+
+  /**
+   * A start ends the trip before it. A stop in that very moment is not taken for the start's own.
+   */
+  @Test
+  fun aStopWhileAStartEndsTheTripBeforeIsFinal() {
+    service.whileStopping = { elsewhere { core.stopNavigation() } }
+    assertFalse(core.startNavigation(new))
+    assertStopped()
+    assertFalse("no service without a trip", service.up)
+    assertTrue("nobody listens", gps.idle)
+  }
+
+  /** The trip is in place and about to listen for fixes: the stop had no listener to take off. */
+  @Test
+  fun aStopWhileAStartRegistersForFixesIsFinal() {
+    gps.whileAdding = { elsewhere { core.stopNavigation() } }
+    assertFalse(core.startNavigation(new))
+    assertStopped()
+    assertFalse("no service without a trip", service.up)
+    assertTrue("nobody listens", gps.idle)
+  }
+
+  /** The same, and the next trip runs already: it keeps its fixes. */
+  @Test
+  fun aNewerTripKeepsItsFixesWhenAnOlderStartWasStopped() {
+    gps.whileAdding = {
+      elsewhere {
+        core.stopNavigation()
+        assertTrue(core.startNavigation(newer))
+      }
+    }
+    assertFalse(core.startNavigation(new))
+    assertTrue(core.isNavigatingOn(newer))
+    ride(fix(2))
+    assertGuides(newer, stepsLeft = 5, at = fix(2))
+    assertTrue(service.up)
+  }
+
+  // Two changes at once: the newest one counts.
+
+  @Test
+  fun theNewestOfTwoNewRoutesCounts() {
+    newSession.whileStarting = { elsewhere { assertTrue(core.replaceRoute(newer)) } }
+    assertFalse(core.replaceRoute(new))
+    assertTrue(core.isNavigatingOn(newer))
+    assertFalse(core.isNavigatingOn(new))
+    assertTrue("the older one is let go", newSession.destroyed)
+    assertGuides(newer, stepsLeft = 5, at = fix(1))
+  }
+
+  @Test
+  fun theNewestOfTwoStartsCounts() {
+    newSession.whileStarting = { elsewhere { assertTrue(core.startNavigation(newer)) } }
+    assertFalse(core.startNavigation(new))
+    assertGuides(newer, stepsLeft = 5, at = fix(1))
+    ride(fix(2))
+    assertGuides(newer, stepsLeft = 5, at = fix(2))
+    assertTrue(service.up)
+  }
+
+  // What is said and shown.
+
+  /** The service is the notification and, in an app, the maneuver voice. */
+  @Test
+  fun aNewRouteHandsNothingOfTheOldOneToTheService() {
+    ride(fix(2))
+    service.states.clear()
+    assertTrue(core.replaceRoute(new))
+    drain()
+    ride(fix(3))
+    ride(fix(4))
+    assertFalse(service.states.any { it.routeGeometry == old.geometry })
+    assertTrue("the new route's come", service.states.any { it.routeGeometry == new.geometry })
+  }
+
+  /** The fix is the old trip's state already, and what follows from it is under way. */
+  @Test
+  fun anInstructionOfTheOldRouteIsNotSaidAfterTheNewOne() {
+    core.deviationHandler = RouteDeviationHandler { _, _, _ ->
+      elsewhere { assertTrue(core.replaceRoute(new)) }
+      CorrectiveAction.DoNothing
+    }
+    oldSession.deviation = RouteDeviation.OffRoute(80.0)
+    voice.said.clear()
+    ride(fix(2))
+    assertGuides(new, stepsLeft = 4, at = fix(2))
+    assertEquals(emptyList<String>(), voice.said.filter { it.startsWith("old") })
+  }
+
+  // A certain step is left.
+
+  @Test
+  fun aStepIsLeftOnlyFromTheOneAskedFor() {
+    assertTrue(core.replaceRoute(new))
+    core.advanceToNextStep(from = old.steps.first())
+    assertGuides(new, stepsLeft = 4, at = fix(1))
+    core.advanceToNextStep(from = new.steps.first())
+    assertGuides(new, stepsLeft = 3, at = fix(1))
+  }
+
   // The test's hands.
+
+  /** Does [change] on another thread, and waits for it. */
+  private fun elsewhere(change: () -> Unit) {
+    worker.submit(Runnable(change)).get(SECONDS, TimeUnit.SECONDS)
+  }
 
   private fun assertGuides(route: Route, stepsLeft: Int, at: UserLocation) {
     val state = core.state.value
@@ -334,13 +464,20 @@ class TripChangeDuringFixTest {
     override val lastHeading: Heading? = null
     private val listeners = LinkedHashMap<LocationUpdateListener, Executor>()
     private lateinit var executor: Executor
+    /** Once, right before a listener is there. */
+    @Volatile var whileAdding: (() -> Unit)? = null
     val idle: Boolean
       @Synchronized get() = listeners.isEmpty()
 
-    @Synchronized
     override fun addListener(listener: LocationUpdateListener, executor: Executor) {
-      listeners[listener] = executor
-      this.executor = executor
+      whileAdding?.let {
+        whileAdding = null
+        it()
+      }
+      synchronized(this) {
+        listeners[listener] = executor
+        this.executor = executor
+      }
     }
 
     @Synchronized
@@ -362,10 +499,21 @@ class TripChangeDuringFixTest {
 
   private class Service : ForegroundServiceManager {
     val states = CopyOnWriteArrayList<NavigationState>()
+    @Volatile var up = false
+    /** Once, while it is being stopped. */
+    @Volatile var whileStopping: (() -> Unit)? = null
 
-    override fun startService(stopNavigation: () -> Unit) = Unit
+    override fun startService(stopNavigation: () -> Unit) {
+      up = true
+    }
 
-    override fun stopService() = Unit
+    override fun stopService() {
+      up = false
+      whileStopping?.let {
+        whileStopping = null
+        it()
+      }
+    }
 
     override fun onNavigationStateUpdated(state: NavigationState) {
       states += state
@@ -386,10 +534,10 @@ class TripChangeDuringFixTest {
   }
 
   /**
-   * The Rust session's replies (`common/ferrostar/src/navigation_controller/mod.rs`) for a rider who
-   * stays on one step: `get_initial_state` starts on the first step, `update_user_location` keeps
-   * the steps of the state it is given and moves the rider, `advance_to_next_step` drops the first
-   * step and keeps the rider. Each fix has an instruction of its own to say.
+   * The Rust session's replies (`common/ferrostar/src/navigation_controller/mod.rs`) for a rider
+   * who stays on one step: `get_initial_state` starts on the first step, `update_user_location`
+   * keeps the steps of the state it is given and moves the rider, `advance_to_next_step` drops the
+   * first step and keeps the rider. Each fix has an instruction of its own to say.
    */
   private class FakeSession(private val route: Route) : NavigationSession(NoHandle) {
     @Volatile var held: Held? = null
