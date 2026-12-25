@@ -449,8 +449,7 @@ class TripChangeDuringFixTest {
       check(release.await(2 * SECONDS, TimeUnit.SECONDS)) { "never released" }
     }
 
-    fun awaitInFlight() =
-        assertTrue("in flight", inFlight.await(SECONDS, TimeUnit.SECONDS))
+    fun awaitInFlight() = assertTrue("in flight", inFlight.await(SECONDS, TimeUnit.SECONDS))
 
     fun finish() {
       release.countDown()
